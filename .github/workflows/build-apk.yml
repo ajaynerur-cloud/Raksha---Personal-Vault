@@ -1,4 +1,4 @@
-name: Build Android APK
+name: Build Raksha (Android APK + Windows EXE)
 
 on:
   push:
@@ -69,3 +69,39 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: Raksha.apk
+
+  windows-exe:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt pyinstaller
+
+      - name: Test encryption and sync
+        run: |
+          python test_vault.py
+          python test_users.py
+          python test_sync.py
+
+      - name: Build Raksha.exe
+        run: pyinstaller --noconfirm --onefile --windowed --name Raksha --icon raksha.ico raksha_desktop.py
+
+      - name: Upload EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: Raksha-windows-exe
+          path: desktop/dist/Raksha.exe
+
+      - name: Publish GitHub Release (on v* tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: desktop/dist/Raksha.exe
