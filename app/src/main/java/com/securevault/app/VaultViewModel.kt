@@ -13,6 +13,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.securevault.app.data.ShareItem
 import com.securevault.app.data.SyncStats
 import com.securevault.app.data.VaultEntry
 import com.securevault.app.data.VaultRepository
@@ -34,6 +35,7 @@ sealed interface Screen {
     data object Home : Screen
     data class Edit(val entryId: String?) : Screen
     data object Settings : Screen
+    data object Share : Screen
 }
 
 class VaultViewModel(app: Application) : AndroidViewModel(app) {
@@ -80,6 +82,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
     fun anyUserExists(): Boolean = repo.anyUserExists()
     fun userTaken(userId: String): Boolean = repo.userExists(userId)
     fun openSettings() { authError = null; screen = Screen.Settings }
+    fun openShare() { authError = null; screen = Screen.Share }
     fun goHome() { authError = null; screen = Screen.Home }
     fun clearAuthError() { authError = null }
     fun findEntry(id: String): VaultEntry? = entries.value.firstOrNull { it.id == id }
@@ -118,6 +121,8 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
     /** Locks the vault and signs the user out. */
     fun lock() {
         cancelHosting()
+        cancelShareHost()
+        incomingShare = null
         repo.lock()
         currentUser = null
         authError = null
@@ -285,11 +290,115 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // ------------------------------------------------------------ sharing with another person
+
+    /** Non-null while this device shows a share QR code. */
+    var shareHost by mutableStateOf<SyncProtocol.ShareHost?>(null)
+        private set
+    var sharing by mutableStateOf(false)
+        private set
+    /** Passwords received from the other person, waiting for the user to accept or discard. */
+    var incomingShare by mutableStateOf<SyncProtocol.ShareResult?>(null)
+        private set
+    private var shareJob: Job? = null
+    private var shareCancelled = false
+
+    /** Re-checks the master password (with lockout) before passwords are sent to someone. */
+    fun confirmMaster(masterPassword: String, onOk: () -> Unit) {
+        if (blockedByLockout()) return
+        launchBusy {
+            val ok = withContext(Dispatchers.Default) { repo.verify(masterPassword.toCharArray()) }
+            if (ok) {
+                resetFailures()
+                authError = null
+                onOk()
+            } else {
+                authError = registerFailure()
+            }
+        }
+    }
+
+    /** Show a share QR code, offering the chosen entries (may be empty = only receive). */
+    fun startShareHost(ids: Set<String>) {
+        if (shareJob != null) return
+        shareCancelled = false
+        shareJob = viewModelScope.launch {
+            try {
+                val items = withContext(Dispatchers.Default) { repo.exportItems(ids) }
+                val host = withContext(Dispatchers.IO) { SyncProtocol.ShareHost.open(deviceName, currentUser ?: "") }
+                shareHost = host
+                onShareResult(host.awaitShare(items, deviceName, currentUser ?: ""))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!shareCancelled) snackbar = e.message ?: "Sharing failed"
+            } finally {
+                shareHost?.close()
+                shareHost = null
+                shareJob = null
+            }
+        }
+    }
+
+    fun cancelShareHost() {
+        shareCancelled = true
+        shareHost?.close()
+        shareJob?.cancel()
+    }
+
+    /** Scanned the other person's share QR code. */
+    fun shareWithScanned(qrText: String, ids: Set<String>) {
+        if (sharing) return
+        viewModelScope.launch {
+            sharing = true
+            try {
+                val items = withContext(Dispatchers.Default) { repo.exportItems(ids) }
+                onShareResult(SyncProtocol.shareAsClient(qrText, items, deviceName, currentUser ?: ""))
+            } catch (e: IllegalArgumentException) {
+                snackbar = e.message ?: "Not a Raksha share code"
+            } catch (e: GeneralSecurityException) {
+                snackbar = "Sharing failed – please ask for a new QR code and scan again"
+            } catch (e: IOException) {
+                snackbar = "Could not reach the other device. Check you are on the same Wi-Fi and the QR code is still showing."
+            } catch (e: Exception) {
+                snackbar = "Sharing failed: ${e.message ?: e.javaClass.simpleName}"
+            } finally {
+                sharing = false
+            }
+        }
+    }
+
+    private fun onShareResult(result: SyncProtocol.ShareResult) {
+        val peer = result.peerUser.ifBlank { "the other person" }
+        if (result.received.isEmpty()) {
+            snackbar = if (result.sent > 0) "Sent ${result.sent} password(s) to $peer" else "$peer didn't send any passwords"
+        } else {
+            incomingShare = result
+        }
+    }
+
+    /** Saves only the received passwords the user ticked. */
+    fun acceptIncoming(chosen: List<ShareItem>) {
+        val result = incomingShare ?: return
+        incomingShare = null
+        val peer = result.peerUser.ifBlank { "another user" }
+        launchBusy {
+            val added = withContext(Dispatchers.Default) { repo.importItems(chosen, peer) }
+            snackbar = "Saved $added password(s) from $peer" + if (result.sent > 0) " · sent ${result.sent}" else ""
+            screen = Screen.Home
+        }
+    }
+
+    fun discardIncoming() {
+        incomingShare = null
+    }
+
     private fun describe(s: SyncStats, peer: String) =
         "Synced with $peer: ${s.added} added, ${s.updated} updated, ${s.deleted} deleted"
 
     override fun onCleared() {
         cancelHosting()
+        cancelShareHost()
         super.onCleared()
     }
 

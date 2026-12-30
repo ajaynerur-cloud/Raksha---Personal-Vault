@@ -36,6 +36,9 @@ private data class EncryptedRecord(
     val deleted: Boolean = false,
 )
 
+/** A password being shared with another person (plain text, only kept in memory). */
+data class ShareItem(val site: String, val username: String, val password: String, val description: String)
+
 /** Result of merging entries received from another device. */
 data class SyncStats(val added: Int, val updated: Int, val deleted: Int)
 
@@ -263,6 +266,60 @@ class VaultRepository(context: Context) {
         persist()
         publish()
         return SyncStats(added, updated, deleted)
+    }
+
+    // ---------------------------------------------------------------- sharing with another person
+
+    /** Plain copies of the chosen entries, to send to another user. */
+    @Synchronized
+    fun exportItems(ids: Set<String>): List<ShareItem> {
+        val key = requireKey()
+        return records.filter { it.id in ids && !it.deleted }.map {
+            ShareItem(
+                site = CryptoManager.decryptString(key, it.site),
+                username = CryptoManager.decryptString(key, it.username),
+                password = CryptoManager.decryptString(key, it.password),
+                description = CryptoManager.decryptString(key, it.description),
+            )
+        }
+    }
+
+    /** Saves received entries as new, independent entries. Exact duplicates are skipped. */
+    @Synchronized
+    fun importItems(items: List<ShareItem>, sharedBy: String): Int {
+        val key = requireKey()
+        val existing = records.filter { !it.deleted }.map {
+            Triple(
+                CryptoManager.decryptString(key, it.site).lowercase(),
+                CryptoManager.decryptString(key, it.username),
+                CryptoManager.decryptString(key, it.password),
+            )
+        }.toMutableSet()
+        var added = 0
+        for (item in items) {
+            val signature = Triple(item.site.lowercase(), item.username, item.password)
+            if (item.site.isBlank() || item.password.isEmpty() || signature in existing) continue
+            val note = "shared by $sharedBy"
+            val description = if (item.description.isBlank()) note.replaceFirstChar { it.uppercase() }
+            else "${item.description.trim()} ($note)"
+            records.add(
+                EncryptedRecord(
+                    id = UUID.randomUUID().toString(),
+                    site = CryptoManager.encryptString(key, item.site),
+                    username = CryptoManager.encryptString(key, item.username),
+                    description = CryptoManager.encryptString(key, description),
+                    password = CryptoManager.encryptString(key, item.password),
+                    updatedAt = System.currentTimeMillis(),
+                )
+            )
+            existing.add(signature)
+            added++
+        }
+        if (added > 0) {
+            persist()
+            publish()
+        }
+        return added
     }
 
     private fun tombstone(key: ByteArray, id: String, ts: Long) = EncryptedRecord(

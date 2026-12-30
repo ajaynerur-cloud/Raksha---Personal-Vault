@@ -12,5 +12,6 @@ fun SecureVaultApp(vm: VaultViewModel) {
         Screen.Home -> HomeScreen(vm)
         is Screen.Edit -> EditScreen(vm, screen.entryId)
         Screen.Settings -> SettingsScreen(vm)
+        Screen.Share -> ShareScreen(vm)
     }
 }

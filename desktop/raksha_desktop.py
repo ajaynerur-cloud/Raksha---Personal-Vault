@@ -20,12 +20,13 @@ from PySide6.QtCore import QByteArray, QEvent, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
-    QApplication, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+    QApplication, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+    QListWidgetItem,
     QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
     QStackedWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
-from raksha_sync import SyncHost
+from raksha_sync import ShareHost, SyncHost
 from raksha_vault import (ITERATIONS, Entry, Vault, any_user_exists, app_dir, derive_key, generate_password,
                           normalize_user,
                           user_id_error, user_key, vault_path_for)
@@ -83,6 +84,9 @@ QLabel#mono { font-family: Consolas, 'DejaVu Sans Mono', monospace; font-size: 1
 QFrame#warn { background: #F9DEDC; border-radius: 10px; }
 QFrame#header { background: #FFF8F6; border-bottom: 1px solid #EEDCE3; }
 QScrollArea { border: none; background: #FFF8F6; }
+QListWidget { background: white; border: 1px solid #E3D3DA; border-radius: 10px; padding: 4px; }
+QListWidget::item { padding: 8px 6px; border-bottom: 1px solid #F3E9ED; }
+QListWidget::item:selected { background: #FBEFF3; color: #201A1C; }
 """
 
 
@@ -532,6 +536,7 @@ class HomePage(QWidget):
         h.addSpacing(12)
         h.addWidget(button("＋  Add password", "primary", lambda: self.edit(None)))
         h.addWidget(button("📱  Sync devices", None, win.open_sync))
+        h.addWidget(button("🤝  Share", None, win.open_share))
         h.addWidget(button("Settings", None, win.open_settings))
         h.addSpacing(8)
         self.user_chip = label("", "userChip")
@@ -872,6 +877,175 @@ class SyncDialog(QDialog):
         super().done(r)
 
 
+def checklist(rows: list[tuple[str, object]], checked: bool) -> QListWidget:
+    lst = QListWidget()
+    for text, data in rows:
+        it = QListWidgetItem(text)
+        it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+        it.setCheckState(Qt.Checked if checked else Qt.Unchecked)
+        it.setData(Qt.UserRole, data)
+        lst.addItem(it)
+    return lst
+
+
+def checked_data(lst: QListWidget) -> list:
+    return [lst.item(i).data(Qt.UserRole) for i in range(lst.count()) if lst.item(i).checkState() == Qt.Checked]
+
+
+class ShareDialog(QDialog):
+    """Share chosen passwords with another person (another user ID), in both directions."""
+
+    def __init__(self, win: "MainWindow"):
+        super().__init__(win)
+        self.win = win
+        self.host: ShareHost | None = None
+        self.sent = 0
+        self.setWindowTitle("Share passwords")
+        self.resize(560, 660)
+        self.pages = QStackedWidget()
+        root = QVBoxLayout(self)
+        root.setContentsMargins(26, 22, 26, 20)
+        root.addWidget(self.pages)
+
+        # page 1 – choose what to send
+        pick = QWidget()
+        pl = QVBoxLayout(pick)
+        pl.setContentsMargins(0, 0, 0, 0)
+        pl.setSpacing(10)
+        pl.addWidget(label("Share passwords with another person", "h2"))
+        pl.addWidget(label("Tick the passwords you want to send (or none, if you only want to receive). "
+                           "The other person can send you theirs in the same step. Nothing is saved until "
+                           "each of you reviews and accepts it.", "muted", wrap=True))
+        entries = win.vault.entries()
+        self.pick_list = checklist([(f"{e.site}    ·    {e.username or '—'}", e.id) for e in entries], False)
+        pl.addWidget(self.pick_list, 1)
+        sel = QHBoxLayout()
+        sel.addWidget(button("Select all", "flat", lambda: self._set_all(True)))
+        sel.addWidget(button("Select none", "flat", lambda: self._set_all(False)))
+        sel.addStretch(1)
+        pl.addLayout(sel)
+        pl.addWidget(label("📷  The other person opens Raksha → Share → Scan QR code on their phone or tablet.",
+                           "muted", wrap=True))
+        row = QHBoxLayout()
+        row.addStretch(1)
+        row.addWidget(button("Cancel", "flat", self.reject))
+        row.addWidget(button("Show QR code", "primary", self._show_qr))
+        pl.addLayout(row)
+        self.pages.addWidget(pick)
+
+        # page 2 – QR code
+        qrp = QWidget()
+        self.ql = QVBoxLayout(qrp)
+        self.ql.setContentsMargins(0, 0, 0, 0)
+        self.ql.setSpacing(10)
+        self.ql.addWidget(label("Ask the other person to scan this", "h2"))
+        self.ql.addWidget(label("On their phone or tablet: Raksha → Share → tick what they want to send you → "
+                                "Scan QR code.", "muted", wrap=True))
+        self.qr = QLabel()
+        self.qr.setAlignment(Qt.AlignCenter)
+        self.qr.setStyleSheet("background:white;border-radius:12px;padding:12px;")
+        self.ql.addWidget(self.qr, 0, Qt.AlignHCenter)
+        self.qstatus = label("", "muted", wrap=True)
+        self.qstatus.setAlignment(Qt.AlignHCenter)
+        self.ql.addWidget(self.qstatus)
+        self.ql.addStretch(1)
+        qrow = QHBoxLayout()
+        qrow.addStretch(1)
+        qrow.addWidget(button("Cancel", "flat", self.reject))
+        self.ql.addLayout(qrow)
+        self.pages.addWidget(qrp)
+
+        # page 3 – review what was received
+        rev = QWidget()
+        self.rl = QVBoxLayout(rev)
+        self.rl.setContentsMargins(0, 0, 0, 0)
+        self.rl.setSpacing(10)
+        self.rtitle = label("", "h2")
+        self.rinfo = label("", "muted", wrap=True)
+        self.rl.addWidget(self.rtitle)
+        self.rl.addWidget(self.rinfo)
+        self.recv_list = QListWidget()
+        self.rl.addWidget(self.recv_list, 1)
+        rrow = QHBoxLayout()
+        rrow.addStretch(1)
+        self.discard_btn = button("Discard", "flat", self.reject)
+        self.save_btn = button("Save selected", "primary", self._save_selected)
+        rrow.addWidget(self.discard_btn)
+        rrow.addWidget(self.save_btn)
+        self.rl.addLayout(rrow)
+        self.pages.addWidget(rev)
+
+        self.bridge = _SyncBridge()
+        self.bridge.done.connect(self._exchanged)
+        self.received: list[dict] = []
+        self.peer = ""
+
+    def _set_all(self, on: bool):
+        for i in range(self.pick_list.count()):
+            self.pick_list.item(i).setCheckState(Qt.Checked if on else Qt.Unchecked)
+
+    def _show_qr(self):
+        ids = checked_data(self.pick_list)
+        if ids:
+            dlg = MasterPasswordDialog(self, "Confirm sharing",
+                                       f"You are about to send {len(ids)} password(s) to another person. "
+                                       "Enter your master password to confirm.", "Confirm",
+                                       lambda pw: self.win.security.attempt(lambda: self.win.vault.verify(pw)))
+            if dlg.exec() != QDialog.Accepted:
+                return
+        items = self.win.vault.export_items(ids)
+        self.sent = len(items)
+        self.host = ShareHost(items, socket.gethostname() or "Laptop", self.win.user,
+                              lambda got, u, d, err: self.bridge.done.emit(got, (u, d), err))
+        self.qr.setPixmap(qr_pixmap(self.host.uri, 300))
+        what = f"Sending {self.sent} password(s)" if self.sent else "Only receiving (nothing selected to send)"
+        self.qstatus.setText(f"⏳  Waiting for the other person…   {what}.\nThe code works once and expires in 3 minutes.")
+        self.pages.setCurrentIndex(1)
+        self.host.start()
+
+    def _exchanged(self, got, peer, error):
+        if error:
+            self.qstatus.setText("⚠  " + error)
+            return
+        user, device = peer
+        self.peer = user or "another user"
+        self.received = got or []
+        self.recv_list.clear()
+        sent_txt = f"You sent {self.sent} password(s) to {self.peer}." if self.sent else f"You didn't send anything."
+        if not self.received:
+            self.rtitle.setText("Done")
+            self.rinfo.setText(f"{sent_txt}  {self.peer} didn't send you any passwords.")
+            self.recv_list.hide()
+            self.save_btn.hide()
+            self.discard_btn.setText("Close")
+        else:
+            self.rtitle.setText(f"{self.peer} sent you {len(self.received)} password(s)")
+            self.rinfo.setText(f"From {self.peer} ({device}).  {sent_txt}\n"
+                               "Tick the ones you want to keep, then click Save selected.")
+            for i, it in enumerate(self.received):
+                desc = f"\n      {it['description']}" if it.get("description") else ""
+                row = QListWidgetItem(f"{it['site']}    ·    {it['username'] or '—'}{desc}")
+                row.setFlags(row.flags() | Qt.ItemIsUserCheckable)
+                row.setCheckState(Qt.Checked)
+                row.setData(Qt.UserRole, i)
+                self.recv_list.addItem(row)
+        self.pages.setCurrentIndex(2)
+
+    def _save_selected(self):
+        chosen = [self.received[i] for i in checked_data(self.recv_list)]
+        added = self.win.vault.import_items(chosen, self.peer)
+        self.received = []
+        self.accept()
+        self.win.home_page.refresh()
+        self.win.toast(f"Saved {added} password(s) from {self.peer}")
+
+    def done(self, r):
+        if self.host:
+            self.host.cancel()
+        self.received = []  # discard anything not accepted
+        super().done(r)
+
+
 # --------------------------------------------------------------------------- main window
 
 class IdleWatcher(QObject):
@@ -1007,6 +1181,13 @@ class MainWindow(QMainWindow):
 
     def open_settings(self):
         SettingsDialog(self).exec()
+
+    def open_share(self):
+        try:
+            ShareDialog(self).exec()
+        except OSError as ex:
+            QMessageBox.warning(self, "Share", f"Could not start sharing: {ex}")
+        self.home_page.refresh()
 
     def open_sync(self):
         try:

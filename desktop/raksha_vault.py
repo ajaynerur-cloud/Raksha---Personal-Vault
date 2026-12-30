@@ -276,6 +276,37 @@ class Vault:
             self._persist()
         return stats
 
+    # -- sharing with another person (see raksha_sync.py)
+    def export_items(self, ids: list[str]) -> list[dict]:
+        """Plain copies of the chosen entries, to send to another user."""
+        k = self._require_key()
+        wanted = set(ids)
+        return [{"site": dec_str(k, r["site"]), "username": dec_str(k, r["username"]),
+                 "password": dec_str(k, r["password"]), "description": dec_str(k, r["description"])}
+                for r in self._records if r["id"] in wanted and not r.get("deleted")]
+
+    def import_items(self, items: list[dict], shared_by: str) -> int:
+        """Saves received entries as new, independent entries. Exact duplicates are skipped."""
+        k = self._require_key()
+        existing = {(dec_str(k, r["site"]).lower(), dec_str(k, r["username"]), dec_str(k, r["password"]))
+                    for r in self._records if not r.get("deleted")}
+        added = 0
+        for it in items:
+            site, user, pw = str(it["site"]), str(it["username"]), str(it["password"])
+            if not site or not pw or (site.lower(), user, pw) in existing:
+                continue
+            desc = str(it.get("description", "")).strip()
+            note = f"shared by {shared_by}"
+            desc = f"{desc} ({note})" if desc else note.capitalize()
+            self._records.append({"id": str(uuid.uuid4()), "site": enc_str(k, site), "username": enc_str(k, user),
+                                  "description": enc_str(k, desc), "password": enc_str(k, pw),
+                                  "updatedAt": int(time.time() * 1000)})
+            existing.add((site.lower(), user, pw))
+            added += 1
+        if added:
+            self._persist()
+        return added
+
     @staticmethod
     def _tombstone(k: bytes, entry_id: str, ts: int) -> dict:
         empty = lambda: enc_str(k, "")

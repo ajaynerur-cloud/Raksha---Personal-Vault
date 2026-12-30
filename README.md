@@ -31,6 +31,7 @@ Passwords are always shown as `••••••••••`. Tap **View** and
 - **Auto-lock**: the app locks as soon as you switch away from it, and you can tap 🔒 to lock it any time.
 - **Brute-force protection**: after 5 wrong attempts you get a timeout (30 s, then 60 s, 120 s… up to 15 min).
 - **Screenshot blocking**: screenshots, screen recording and the recent-apps preview are blocked.
+- **Share chosen passwords with another person** (for example the family Netflix or the home Wi-Fi): tick what to send and scan each other's QR code. Both people can send in one step, and each reviews what they received before saving.
 - **Sync between phone, tablet and laptop by scanning a QR code**: devices connect directly over your Wi-Fi with one-time end-to-end encryption. There is no cloud and no account, and nothing is sent to any server.
 - **Search** across site, username and description.
 - **Strong password generator**.
@@ -170,6 +171,22 @@ Keep the same passwords on all your devices.
 
 For technical details and troubleshooting, see [docs/SYNC.md](docs/SYNC.md).
 
+## 🤝 Share passwords with another person
+
+Use this to give someone else (a different user ID) only the passwords you choose, and receive theirs at the same time.
+
+1. Both people open **Share** (🤝 on the laptop's top bar, or the share icon on the phone).
+2. Each person ticks the passwords they want to send. Ticking none is fine if you only want to receive.
+3. One person taps **Show my QR code**; the other taps **Scan their QR code**. If either person is sending something, they confirm with their master password first.
+4. Each person sees what they received, unticks anything they don't want, and taps **Save selected**. Nothing is saved without this step.
+
+- Saved passwords are **independent copies** in the receiver's account, labelled "shared by ravi". Later edits are not shared automatically; share again if needed.
+- Anything you don't tick stays private. In the example below, Priya's bank password is never sent.
+- This uses the same one-time AES-256 encryption over your Wi-Fi as Sync. A share code and a sync code can't be mixed up.
+- The laptop can only **show** a code (it has no camera), so one of the two people needs a phone or tablet.
+
+![Sharing](docs/raksha-share-screens.png)
+
 ## Windows laptop / desktop version (Raksha.exe)
 
 The `desktop/` folder contains the Windows version. It has the same features and uses the **same encrypted vault format** as the phone app.
@@ -199,6 +216,8 @@ pip install -r requirements.txt
 python raksha_desktop.py          # run the app
 python test_vault.py              # run the encryption tests
 python test_sync.py               # run the sync tests (two vaults over a real network socket)
+python test_users.py              # multi-user accounts
+python test_share.py              # sharing between two different users
 ```
 
 ## Build locally (optional)

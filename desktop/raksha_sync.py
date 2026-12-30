@@ -171,3 +171,100 @@ def sync_as_client(vault, uri: str, device_name: str, user: str) -> tuple[dict, 
         if msg.get("type") != "merged":
             raise ValueError("Unexpected reply")
         return vault.merge_plain(msg["records"]), str(msg.get("device", "device"))
+
+
+# =========================================================================== sharing between people
+# Like sync, but between DIFFERENT users and only for entries each person picks.
+# QR:  raksha-share://v1?h=..&p=..&k=..&n=<device>&u=<user>
+# Both sides send their chosen items in one exchange (either list may be empty):
+#   client → host : {"type":"share", "device":..., "user":..., "items":[{site,username,password,description}]}
+#   host → client : {"type":"share", "device":..., "user":..., "items":[...]}
+# Received items are only held in memory until the receiver reviews and accepts them.
+
+SHARE_SCHEME = "raksha-share://v1"
+AAD_SHARE_CLIENT = b"raksha-share-v1|C"
+AAD_SHARE_HOST = b"raksha-share-v1|S"
+
+
+def _clean_items(raw) -> list[dict]:
+    out = []
+    for it in raw or []:
+        if isinstance(it, dict) and it.get("site") and it.get("password"):
+            out.append({k: str(it.get(k, "")) for k in ("site", "username", "password", "description")})
+    return out
+
+
+class ShareHost:
+    """Shows a share QR code and waits for the other person to scan it."""
+
+    def __init__(self, items: list[dict], device_name: str, user: str, on_done):
+        self.items = items
+        self.name = device_name
+        self.user = user
+        self.on_done = on_done  # on_done(received_items|None, peer_user, peer_device, error)
+        self.key = secrets.token_bytes(32)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.bind(("0.0.0.0", 0))
+        self.sock.listen(4)
+        self.sock.settimeout(HOST_TIMEOUT_S)
+        self.port = self.sock.getsockname()[1]
+        self.host = local_ip()
+        k = base64.urlsafe_b64encode(self.key).rstrip(b"=").decode()
+        self.uri = (f"{SHARE_SCHEME}?h={self.host}&p={self.port}&k={k}"
+                    f"&n={urllib.parse.quote(device_name)}&u={urllib.parse.quote(user)}")
+        self._cancelled = False
+
+    def start(self) -> None:
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def cancel(self) -> None:
+        self._cancelled = True
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+    def _run(self) -> None:
+        try:
+            while not self._cancelled:
+                conn, _ = self.sock.accept()
+                with conn:
+                    conn.settimeout(30)
+                    try:
+                        msg = recv_frame(conn, self.key, AAD_SHARE_CLIENT)
+                    except (InvalidTag, ValueError, ConnectionError, OSError):
+                        continue
+                    if msg.get("type") != "share":
+                        continue
+                    send_frame(conn, self.key, AAD_SHARE_HOST,
+                               {"type": "share", "device": self.name, "user": self.user, "items": self.items})
+                    self.on_done(_clean_items(msg.get("items")), str(msg.get("user", "")),
+                                 str(msg.get("device", "device")), None)
+                    return
+        except socket.timeout:
+            self.on_done(None, None, None, "Nobody scanned the code in 3 minutes. Please try again.")
+        except Exception as ex:  # noqa: BLE001
+            if not self._cancelled:
+                self.on_done(None, None, None, f"Sharing failed: {ex}")
+        finally:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+
+
+def share_as_client(uri: str, items: list[dict], device_name: str, user: str) -> tuple[list[dict], str, str]:
+    """Scanned someone's share QR code. Returns (received items, their user ID, their device)."""
+    text = uri.strip()
+    if not text.startswith(SHARE_SCHEME + "?"):
+        if text.startswith(SCHEME + "?"):
+            raise ValueError("That is a Sync code. To share with another person, they should open Share.")
+        raise ValueError("This is not a Raksha share QR code")
+    host, port, key, _, _ = parse_uri(text.replace(SHARE_SCHEME, SCHEME, 1))
+    with socket.create_connection((host, port), timeout=10) as s:
+        s.settimeout(60)
+        send_frame(s, key, AAD_SHARE_CLIENT, {"type": "share", "device": device_name, "user": user, "items": items})
+        msg = recv_frame(s, key, AAD_SHARE_HOST)
+        if msg.get("type") != "share":
+            raise ValueError("Unexpected reply")
+        return _clean_items(msg.get("items")), str(msg.get("user", "")), str(msg.get("device", "device"))

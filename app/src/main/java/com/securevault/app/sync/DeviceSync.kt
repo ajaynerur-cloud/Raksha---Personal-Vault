@@ -9,10 +9,12 @@ import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import com.securevault.app.crypto.CryptoManager
+import com.securevault.app.data.ShareItem
 import com.securevault.app.data.SyncStats
 import com.securevault.app.data.VaultRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -179,6 +181,125 @@ object SyncProtocol {
                 val server = ServerSocket(0).apply { soTimeout = 180_000 }
                 val key = CryptoManager.randomBytes(32)
                 return Host(server, buildUri(ip, server.localPort, key, deviceName, user), key, user)
+            }
+        }
+    }
+
+    // ======================================================================= sharing between people
+    // Like sync, but between DIFFERENT users and only for entries each person picks. Both sides send
+    // their chosen items in one exchange (either list may be empty). Same protocol as desktop/raksha_sync.py.
+
+    const val SHARE_SCHEME = "raksha-share://v1"
+    private val AAD_SHARE_CLIENT = "raksha-share-v1|C".toByteArray(Charsets.US_ASCII)
+    private val AAD_SHARE_HOST = "raksha-share-v1|S".toByteArray(Charsets.US_ASCII)
+
+    /** What came back from the other person. Nothing is saved until the user accepts it. */
+    data class ShareResult(val received: List<ShareItem>, val peerUser: String, val peerDevice: String, val sent: Int)
+
+    private fun itemsToJson(items: List<ShareItem>) = JSONArray().apply {
+        items.forEach {
+            put(JSONObject().put("site", it.site).put("username", it.username)
+                .put("password", it.password).put("description", it.description))
+        }
+    }
+
+    private fun itemsFromJson(array: JSONArray?): List<ShareItem> {
+        if (array == null) return emptyList()
+        return (0 until array.length()).mapNotNull { i ->
+            val o = array.optJSONObject(i) ?: return@mapNotNull null
+            val site = o.optString("site")
+            val password = o.optString("password")
+            if (site.isBlank() || password.isEmpty()) null
+            else ShareItem(site, o.optString("username"), password, o.optString("description"))
+        }
+    }
+
+    /** This device scanned the other person's share QR code. */
+    suspend fun shareAsClient(qrText: String, items: List<ShareItem>, deviceName: String, user: String): ShareResult =
+        withContext(Dispatchers.IO) {
+            val t = qrText.trim()
+            if (!t.startsWith("$SHARE_SCHEME?")) {
+                if (t.startsWith("$SCHEME?")) {
+                    throw IllegalArgumentException("That is a Sync code. To share with another person, they should open Share.")
+                }
+                throw IllegalArgumentException("This is not a Raksha share QR code")
+            }
+            val target = parseUri(t.replaceFirst(SHARE_SCHEME, SCHEME))
+            Socket().use { socket ->
+                socket.connect(InetSocketAddress(target.host, target.port), 10_000)
+                socket.soTimeout = 60_000
+                val out = DataOutputStream(socket.getOutputStream().buffered())
+                val input = DataInputStream(socket.getInputStream().buffered())
+                send(out, target.key, AAD_SHARE_CLIENT, JSONObject()
+                    .put("type", "share").put("device", deviceName).put("user", user)
+                    .put("items", itemsToJson(items)))
+                val reply = receive(input, target.key, AAD_SHARE_HOST)
+                if (reply.optString("type") != "share") throw IOException("Unexpected reply")
+                ShareResult(itemsFromJson(reply.optJSONArray("items")), reply.optString("user"),
+                    reply.optString("device", target.name), items.size)
+            }
+        }
+
+    /** This device shows a share QR code and waits for the other person to scan it. */
+    class ShareHost private constructor(
+        private val server: ServerSocket,
+        val uri: String,
+        private val key: ByteArray,
+    ) {
+        suspend fun awaitShare(items: List<ShareItem>, deviceName: String, user: String): ShareResult =
+            withContext(Dispatchers.IO) {
+                try {
+                    while (true) {
+                        val socket = try {
+                            server.accept()
+                        } catch (e: SocketTimeoutException) {
+                            throw IOException("Nobody scanned the code in 3 minutes. Please try again.")
+                        }
+                        socket.use { s ->
+                            s.soTimeout = 30_000
+                            val input = DataInputStream(s.getInputStream().buffered())
+                            val out = DataOutputStream(s.getOutputStream().buffered())
+                            val message = try {
+                                receive(input, key, AAD_SHARE_CLIENT)
+                            } catch (e: GeneralSecurityException) {
+                                null
+                            } catch (e: IOException) {
+                                null
+                            }
+                            if (message != null && message.optString("type") == "share") {
+                                send(out, key, AAD_SHARE_HOST, JSONObject()
+                                    .put("type", "share").put("device", deviceName).put("user", user)
+                                    .put("items", itemsToJson(items)))
+                                return@withContext ShareResult(
+                                    itemsFromJson(message.optJSONArray("items")),
+                                    message.optString("user"),
+                                    message.optString("device", "device"),
+                                    items.size,
+                                )
+                            }
+                        }
+                    }
+                    throw IllegalStateException("unreachable")
+                } finally {
+                    close()
+                }
+            }
+
+        fun close() {
+            try {
+                server.close()
+            } catch (e: IOException) {
+                // already closed
+            }
+        }
+
+        companion object {
+            fun open(deviceName: String, user: String): ShareHost {
+                val ip = localIpv4() ?: throw IOException("Connect to Wi-Fi first")
+                val server = ServerSocket(0).apply { soTimeout = 180_000 }
+                val key = CryptoManager.randomBytes(32)
+                val uri = buildUri(ip, server.localPort, key, deviceName, user).replaceFirst(SCHEME, SHARE_SCHEME)
+                return ShareHost(server, uri, key)
             }
         }
     }

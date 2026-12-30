@@ -1,4 +1,4 @@
-# Raksha device sync (QR code + local Wi-Fi)
+# Raksha device sync and sharing (QR code + local Wi-Fi)
 
 Raksha syncs directly between your own devices on the same Wi-Fi network. There is no cloud and no account, and no internet server is ever involved.
 
@@ -46,3 +46,18 @@ Implementations: `desktop/raksha_sync.py` (tested in `desktop/test_sync.py`) and
 - **"Could not reach the other device"**: check both devices are on the *same* Wi-Fi. Guest networks and some office Wi-Fi block devices from talking to each other. A phone hotspot works: connect the laptop to the phone's hotspot.
 - **Windows**: the first time, Windows Firewall asks whether to allow Raksha. Tick **Private networks** and click **Allow**. If your Wi-Fi is set as a *Public* network, switch it to *Private* in Windows Settings → Network.
 - **Nothing happens after scanning**: the code has expired (3 minutes). Click Sync again to get a new code.
+
+## Sharing with another person (`raksha-share://v1`)
+
+Sharing works like sync, but it is meant for **different** user IDs and carries only the entries each person picks.
+
+- QR: `raksha-share://v1?h=..&p=..&k=..&n=<device>&u=<user>`. Same framing as sync, but with AAD `raksha-share-v1|C` / `raksha-share-v1|S`, so share and sync messages can never be mixed up.
+- Both directions happen in one exchange, and either list may be empty:
+  ```
+  client → host : {"type":"share", "device":..., "user":..., "items":[{site,username,password,description}]}
+  host → client : {"type":"share", "device":..., "user":..., "items":[...]}
+  ```
+- Before sending anything, the sender must re-enter their master password.
+- Received items stay in memory only. The receiver ticks which ones to keep, and those are saved as **new, independent entries** with "shared by <user>" added to the description. Exact duplicates (same site, username and password) are skipped.
+
+Implementations: `ShareHost` / `share_as_client` in `desktop/raksha_sync.py` (tested in `desktop/test_share.py`), and `SyncProtocol.ShareHost` / `shareAsClient` in `DeviceSync.kt`.
