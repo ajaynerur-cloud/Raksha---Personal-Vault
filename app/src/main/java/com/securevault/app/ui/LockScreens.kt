@@ -26,7 +26,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -34,13 +36,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.securevault.app.R
 import com.securevault.app.VaultViewModel
+import com.securevault.app.data.VaultRepository
 
 const val MIN_MASTER_LENGTH = 8
 
@@ -89,28 +94,46 @@ private fun AppLogo(subtitle: String) {
 }
 
 @Composable
-fun SetupScreen(vm: VaultViewModel) {
+fun CreateAccountScreen(vm: VaultViewModel) {
+    var userId by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var confirm by remember { mutableStateOf("") }
     var showErrors by remember { mutableStateOf(false) }
     val host = remember { SnackbarHostState() }
     VmSnackbarEffect(vm, host)
+    val canSignIn = remember { vm.anyUserExists() }
 
+    val userError = VaultRepository.userIdError(userId)
+        ?: if (vm.userTaken(userId)) "This user ID is already taken on this device" else null
     val tooShort = password.length < MIN_MASTER_LENGTH
     val mismatch = password != confirm
     val submit = {
         showErrors = true
-        if (!tooShort && !mismatch) vm.createVault(password)
+        if (userError == null && !tooShort && !mismatch) vm.createAccount(userId, password)
     }
 
     Scaffold(snackbarHost = { SnackbarHost(host) }) { padding ->
         Box(Modifier.padding(padding)) {
             CenteredForm {
-                AppLogo("Create a master password. You will enter it to open the app and to view any saved password.")
+                AppLogo("Create your account. Everyone on this device gets their own user ID, master password and separately encrypted passwords.")
+                OutlinedTextField(
+                    value = userId,
+                    onValueChange = { userId = it.trim() },
+                    label = { Text("User ID") },
+                    placeholder = { Text("e.g. ravi") },
+                    singleLine = true,
+                    isError = showErrors && userError != null,
+                    supportingText = if (showErrors && userError != null) {
+                        { Text(userError) }
+                    } else null,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next),
+                    enabled = !vm.busy,
+                    modifier = Modifier.fillMaxWidth(),
+                )
                 PasswordField(
                     value = password,
                     onValueChange = { password = it },
-                    label = "New master password",
+                    label = "Master password",
                     imeAction = ImeAction.Next,
                     isError = showErrors && tooShort,
                     supportingText = if (showErrors && tooShort) "Use at least $MIN_MASTER_LENGTH characters"
@@ -143,7 +166,12 @@ fun SetupScreen(vm: VaultViewModel) {
                 }
                 Button(onClick = submit, enabled = !vm.busy, modifier = Modifier.fillMaxWidth()) {
                     if (vm.busy) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-                    else Text("Create vault")
+                    else Text("Create account")
+                }
+                if (canSignIn) {
+                    TextButton(onClick = vm::showSignIn, enabled = !vm.busy) {
+                        Text("Already have an account? Sign in")
+                    }
                 }
             }
         }
@@ -151,16 +179,26 @@ fun SetupScreen(vm: VaultViewModel) {
 }
 
 @Composable
-fun UnlockScreen(vm: VaultViewModel) {
+fun SignInScreen(vm: VaultViewModel) {
+    var userId by remember { mutableStateOf(vm.lastUser) }
     var password by remember { mutableStateOf("") }
     val host = remember { SnackbarHostState() }
     VmSnackbarEffect(vm, host)
-    val submit = { if (password.isNotEmpty() && !vm.busy) vm.unlock(password) }
+    val submit = { if (userId.isNotBlank() && password.isNotEmpty() && !vm.busy) vm.signIn(userId, password) }
 
     Scaffold(snackbarHost = { SnackbarHost(host) }) { padding ->
         Box(Modifier.padding(padding)) {
             CenteredForm {
-                AppLogo("Enter your master password to unlock.")
+                AppLogo("Sign in with your user ID and master password.")
+                OutlinedTextField(
+                    value = userId,
+                    onValueChange = { userId = it.trim(); vm.clearAuthError() },
+                    label = { Text("User ID") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next),
+                    enabled = !vm.busy,
+                    modifier = Modifier.fillMaxWidth(),
+                )
                 PasswordField(
                     value = password,
                     onValueChange = { password = it; vm.clearAuthError() },
@@ -172,11 +210,14 @@ fun UnlockScreen(vm: VaultViewModel) {
                 )
                 Button(
                     onClick = submit,
-                    enabled = password.isNotEmpty() && !vm.busy,
+                    enabled = userId.isNotBlank() && password.isNotEmpty() && !vm.busy,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     if (vm.busy) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-                    else Text("Unlock")
+                    else Text("Sign in")
+                }
+                TextButton(onClick = vm::showCreateAccount, enabled = !vm.busy) {
+                    Text("New user? Create an account")
                 }
             }
         }

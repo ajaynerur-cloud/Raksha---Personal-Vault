@@ -44,15 +44,16 @@ object CryptoManager {
     }
 
     /** Returns IV || ciphertext || GCM tag. */
-    fun encrypt(key: ByteArray, plaintext: ByteArray): ByteArray {
+    fun encrypt(key: ByteArray, plaintext: ByteArray, aad: ByteArray? = null): ByteArray {
         val iv = randomBytes(IV_BYTES)
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(TAG_BITS, iv))
+        if (aad != null) cipher.updateAAD(aad)
         return iv + cipher.doFinal(plaintext)
     }
 
     /** Throws [GeneralSecurityException] if the key is wrong or the data was modified. */
-    fun decrypt(key: ByteArray, blob: ByteArray): ByteArray {
+    fun decrypt(key: ByteArray, blob: ByteArray, aad: ByteArray? = null): ByteArray {
         if (blob.size <= IV_BYTES) throw GeneralSecurityException("Ciphertext too short")
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(
@@ -60,6 +61,7 @@ object CryptoManager {
             SecretKeySpec(key, "AES"),
             GCMParameterSpec(TAG_BITS, blob, 0, IV_BYTES)
         )
+        if (aad != null) cipher.updateAAD(aad)
         return cipher.doFinal(blob, IV_BYTES, blob.size - IV_BYTES)
     }
 

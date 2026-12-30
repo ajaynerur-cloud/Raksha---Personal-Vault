@@ -12,6 +12,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.OutputStream
 import java.security.GeneralSecurityException
+import java.security.MessageDigest
 import java.util.UUID
 
 /** What the list screen shows. The password itself is NOT here – it stays encrypted. */
@@ -31,7 +32,12 @@ private data class EncryptedRecord(
     val description: String,
     val password: String,
     val updatedAt: Long,
+    /** Deleted entries are kept as empty markers so the deletion also syncs to other devices. */
+    val deleted: Boolean = false,
 )
+
+/** Result of merging entries received from another device. */
+data class SyncStats(val added: Int, val updated: Int, val deleted: Int)
 
 private class VaultHeader(
     val salt: ByteArray,
@@ -52,7 +58,14 @@ private class VaultHeader(
  */
 class VaultRepository(context: Context) {
 
-    private val file = AtomicFile(File(context.filesDir, "vault.json"))
+    // Multi-user: each user has their own vault file in users/, named by a hash of the user ID
+    // and encrypted with that user's own master password.
+    private val usersDir = File(context.filesDir, "users")
+    private var file: AtomicFile? = null
+
+    /** The signed-in user's ID (normalized), or null when locked. */
+    var currentUser: String? = null
+        private set
 
     private var vaultKey: ByteArray? = null
     private var header: VaultHeader? = null
@@ -63,10 +76,21 @@ class VaultRepository(context: Context) {
 
     val isUnlocked: Boolean get() = vaultKey != null
 
-    fun exists(): Boolean = file.baseFile.exists()
+    fun anyUserExists(): Boolean = usersDir.listFiles { f -> f.name.endsWith(".json") }?.isNotEmpty() == true
+
+    fun userExists(userId: String): Boolean = fileFor(userId).exists()
+
+    private fun fileFor(userId: String) = File(usersDir, "${userKey(userId)}.json")
+
+    private fun requireFile(): AtomicFile = file ?: throw IllegalStateException("Not signed in")
 
     @Synchronized
-    fun create(masterPassword: CharArray) {
+    fun create(userId: String, masterPassword: CharArray) {
+        val target = fileFor(userId)
+        require(!target.exists()) { "This user ID is already taken on this device" }
+        usersDir.mkdirs()
+        file = AtomicFile(target)
+        currentUser = normalizeUser(userId)
         val salt = CryptoManager.randomBytes(CryptoManager.SALT_BYTES)
         val iterations = CryptoManager.DEFAULT_ITERATIONS
         val newKey = CryptoManager.randomBytes(CryptoManager.KEY_BYTES)
@@ -84,17 +108,35 @@ class VaultRepository(context: Context) {
         publish()
     }
 
-    /** Returns false if the master password is wrong. */
+    /** Returns false if the user ID doesn't exist or the master password is wrong. */
     @Synchronized
-    fun unlock(masterPassword: CharArray): Boolean {
-        val json = parse(file.readFully())
+    fun unlock(userId: String, masterPassword: CharArray): Boolean {
+        val target = fileFor(userId)
+        if (!target.exists()) {
+            // Same delay as a real attempt, so user IDs can't be discovered by timing.
+            CryptoManager.deriveKey(masterPassword, ByteArray(CryptoManager.SALT_BYTES), CryptoManager.DEFAULT_ITERATIONS)
+            masterPassword.fill('\u0000')
+            return false
+        }
+        val candidate = AtomicFile(target)
+        val json = parse(candidate.readFully())
         val h = readHeader(json)
         val key = unwrap(h, masterPassword) ?: return false
         records = readRecords(json)
         header = h
         vaultKey = key
+        file = candidate
+        currentUser = normalizeUser(userId)
         publish()
         return true
+    }
+
+    /** Permanently deletes the signed-in user's vault from this device. */
+    @Synchronized
+    fun deleteCurrentAccount() {
+        val f = requireFile()
+        lock()
+        f.delete()
     }
 
     /** Checks the master password again (used before showing a password). */
@@ -112,6 +154,8 @@ class VaultRepository(context: Context) {
         vaultKey = null
         header = null
         records = mutableListOf()
+        file = null
+        currentUser = null
         _entries.value = emptyList()
     }
 
@@ -119,7 +163,7 @@ class VaultRepository(context: Context) {
     @Synchronized
     fun revealPassword(id: String): String {
         val key = requireKey()
-        val record = records.first { it.id == id }
+        val record = records.first { it.id == id && !it.deleted }
         return CryptoManager.decryptString(key, record.password)
     }
 
@@ -152,11 +196,84 @@ class VaultRepository(context: Context) {
 
     @Synchronized
     fun delete(id: String) {
-        requireKey()
-        records.removeAll { it.id == id }
+        val key = requireKey()
+        val index = records.indexOfFirst { it.id == id }
+        if (index >= 0) records[index] = tombstone(key, id, System.currentTimeMillis())
         persist()
         publish()
     }
+
+    // ---------------------------------------------------------------- sync
+
+    /** All records decrypted (incl. deleted markers). Only ever sent inside the encrypted sync channel. */
+    @Synchronized
+    fun exportPlain(): JSONArray {
+        val key = requireKey()
+        return JSONArray().apply {
+            records.forEach { r ->
+                put(
+                    JSONObject()
+                        .put("id", r.id)
+                        .put("site", CryptoManager.decryptString(key, r.site))
+                        .put("username", CryptoManager.decryptString(key, r.username))
+                        .put("description", CryptoManager.decryptString(key, r.description))
+                        .put("password", CryptoManager.decryptString(key, r.password))
+                        .put("updatedAt", r.updatedAt)
+                        .put("deleted", r.deleted)
+                )
+            }
+        }
+    }
+
+    /** Merges records from another device. For each entry the most recent edit wins. */
+    @Synchronized
+    fun mergePlain(incoming: JSONArray): SyncStats {
+        val key = requireKey()
+        var added = 0
+        var updated = 0
+        var deleted = 0
+        for (i in 0 until incoming.length()) {
+            val p = incoming.getJSONObject(i)
+            val id = p.getString("id")
+            val ts = p.optLong("updatedAt")
+            val isDeleted = p.optBoolean("deleted", false)
+            val index = records.indexOfFirst { it.id == id }
+            val old = records.getOrNull(index)
+            if (old != null && ts <= old.updatedAt) continue
+            val record = if (isDeleted) tombstone(key, id, ts) else EncryptedRecord(
+                id = id,
+                site = CryptoManager.encryptString(key, p.getString("site")),
+                username = CryptoManager.encryptString(key, p.getString("username")),
+                description = CryptoManager.encryptString(key, p.getString("description")),
+                password = CryptoManager.encryptString(key, p.getString("password")),
+                updatedAt = ts,
+            )
+            if (old == null) {
+                records.add(record)
+                if (!isDeleted) added++
+            } else {
+                records[index] = record
+                when {
+                    isDeleted && !old.deleted -> deleted++
+                    !isDeleted && old.deleted -> added++
+                    !isDeleted -> updated++
+                }
+            }
+        }
+        persist()
+        publish()
+        return SyncStats(added, updated, deleted)
+    }
+
+    private fun tombstone(key: ByteArray, id: String, ts: Long) = EncryptedRecord(
+        id = id,
+        site = CryptoManager.encryptString(key, ""),
+        username = CryptoManager.encryptString(key, ""),
+        description = CryptoManager.encryptString(key, ""),
+        password = CryptoManager.encryptString(key, ""),
+        updatedAt = ts,
+        deleted = true,
+    )
 
     /** Returns false if [oldPassword] is wrong. */
     @Synchronized
@@ -180,7 +297,7 @@ class VaultRepository(context: Context) {
     /** The vault file is already fully encrypted, so a backup is simply a copy of it. */
     @Synchronized
     fun exportTo(out: OutputStream) {
-        out.write(file.readFully())
+        out.write(requireFile().readFully())
         out.flush()
     }
 
@@ -207,7 +324,7 @@ class VaultRepository(context: Context) {
         } finally {
             key.fill(0)
         }
-        writeFile(toJson(h, recs).toString().toByteArray(Charsets.UTF_8))
+        writeFile(requireFile(), toJson(h, recs).toString().toByteArray(Charsets.UTF_8))
         lock()
         return true
     }
@@ -230,7 +347,7 @@ class VaultRepository(context: Context) {
 
     private fun publish() {
         val key = vaultKey ?: return
-        _entries.value = records.map {
+        _entries.value = records.filter { !it.deleted }.map {
             VaultEntry(
                 id = it.id,
                 site = CryptoManager.decryptString(key, it.site),
@@ -243,11 +360,11 @@ class VaultRepository(context: Context) {
 
     private fun persist() {
         val h = header ?: throw IllegalStateException("Vault is locked")
-        writeFile(toJson(h, records).toString().toByteArray(Charsets.UTF_8))
+        writeFile(requireFile(), toJson(h, records).toString().toByteArray(Charsets.UTF_8))
     }
 
     /** Atomic write: a crash mid-save can never leave a half-written vault. */
-    private fun writeFile(bytes: ByteArray) {
+    private fun writeFile(file: AtomicFile, bytes: ByteArray) {
         val out = file.startWrite()
         try {
             out.write(bytes)
@@ -288,6 +405,7 @@ class VaultRepository(context: Context) {
                 description = o.getString("description"),
                 password = o.getString("password"),
                 updatedAt = o.optLong("updatedAt"),
+                deleted = o.optBoolean("deleted", false),
             )
         }
     } catch (e: JSONException) {
@@ -315,12 +433,29 @@ class VaultRepository(context: Context) {
                             .put("description", r.description)
                             .put("password", r.password)
                             .put("updatedAt", r.updatedAt)
+                            .apply { if (r.deleted) put("deleted", true) }
                     )
                 }
             })
         }
 
     companion object {
+        private val USER_ID_REGEX = Regex("^[a-z0-9._@-]{3,32}$")
+
+        fun normalizeUser(userId: String): String = userId.trim().lowercase()
+
+        /** Returns an error message, or null if the user ID is valid. */
+        fun userIdError(userId: String): String? =
+            if (USER_ID_REGEX.matches(normalizeUser(userId))) null
+            else "User ID must be 3–32 characters: letters, numbers, . _ - @"
+
+        /** Same as the desktop app: first 32 hex chars of SHA-256(normalized user ID). */
+        fun userKey(userId: String): String =
+            MessageDigest.getInstance("SHA-256")
+                .digest(normalizeUser(userId).toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+                .take(32)
+
         private const val FORMAT = "securevault-v1"
         private const val NOT_A_VAULT = "Not a valid SecureVault backup file"
     }

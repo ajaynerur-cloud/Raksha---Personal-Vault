@@ -3,7 +3,11 @@
 <h1 align="center">रक्षा · Raksha</h1>
 <p align="center"><i>Sanskrit for "protection, safeguarding"</i></p>
 
-A private, offline password manager for Android phones **and** tablets.
+A private, offline password manager for **Android phones, tablets and Windows laptops**.
+
+![Raksha on Android](docs/raksha-android-screens.png)
+
+![Raksha on Windows](docs/raksha-windows-screens.png)
 
 For each account you save:
 
@@ -20,19 +24,29 @@ Passwords are always shown as `••••••••••`. Tap **View** and
 
 ## Features
 
+- **Multiple users per device**: each person signs in with their own **user ID and master password**. Every account has its own separately encrypted vault, so nobody can see anyone else's passwords.
 - **Automatic encryption**: every field is encrypted with AES-256-GCM the moment you tap Save.
 - **View button with re-check**: you must type your master password to reveal a password. It hides again after 30 seconds.
 - **Copy button**: copied passwords are marked sensitive and wiped from the clipboard after 30 seconds.
 - **Auto-lock**: the app locks as soon as you switch away from it, and you can tap 🔒 to lock it any time.
 - **Brute-force protection**: after 5 wrong attempts you get a timeout (30 s, then 60 s, 120 s… up to 15 min).
 - **Screenshot blocking**: screenshots, screen recording and the recent-apps preview are blocked.
-- **No internet permission**: the app has no way to send your data anywhere.
+- **Sync between phone, tablet and laptop by scanning a QR code**: devices connect directly over your Wi-Fi with one-time end-to-end encryption. There is no cloud and no account, and nothing is sent to any server.
 - **Search** across site, username and description.
 - **Strong password generator**.
 - **Encrypted backup and restore**, so you can move to a new phone or recover after reinstalling.
 - **Change master password** at any time.
 - **Phone and tablet layouts**: one column on phones, 2–3 columns on tablets. Light and dark mode, using Material You colours on Android 12+.
 - Works on Android 8.0 or newer.
+
+## Multiple users
+
+- **Create account** asks for a user ID (3–32 characters: letters, numbers, `. _ - @`; capital letters don't matter) and a master password.
+- **Sign in** asks for your user ID and master password. A wrong user ID and a wrong password give the same error, so the app doesn't reveal which accounts exist.
+- Each account is a separate vault file. Its name is a hash of the user ID, and it is encrypted with that user's own master password.
+- Wrong-password timeouts are counted per account.
+- **Settings → Delete my account** permanently removes your account (master password required). Other users are not affected.
+- Backup and restore work per account. Restoring a backup replaces only the signed-in user's passwords.
 
 ## How the encryption works
 
@@ -85,7 +99,7 @@ Then open **Releases** on your phone and tap `Raksha.apk`.
 
 1. Copy or download `Raksha.apk` onto the device.
 2. Tap the file. If Android asks, allow **Install unknown apps** for your browser or file manager.
-3. Open **Raksha** and create your master password.
+3. Open **Raksha**, tap **Create account**, and choose a user ID and master password. Other people using the same device can create their own accounts.
 
 Repeat on each device. Each device keeps its own vault. To copy your passwords to another device, use **Settings → Export encrypted backup** on the first device and **Restore from backup** on the second.
 
@@ -135,6 +149,58 @@ Push again or re-run the workflow. You now get a signed release APK.
 
 ---
 
+## 🔄 Sync between phone, tablet and laptop (QR code)
+
+Keep the same passwords on all your devices.
+
+**Phone/tablet ↔ laptop**
+1. Connect both devices to the same Wi-Fi.
+2. On the laptop, click **📱 Sync devices**. A QR code appears.
+3. On the phone or tablet, open **Settings → Sync devices → Scan QR code** and point the camera at the laptop screen.
+4. A few seconds later both devices show "Synced with …" and have the same passwords.
+
+**Phone ↔ tablet:** on one device tap **Show QR code**, and on the other tap **Scan QR code**.
+
+- Passwords added or changed on either device are copied to the other. Where the same entry differs, the most recent edit wins, and deletions sync too.
+- Sign in to the **same user ID** on both devices. Sync refuses to mix accounts: if Ravi scans a code shown under Priya's account, nothing is synced. The master passwords on the two devices can be different.
+- The QR code holds a one-time encryption key, so only a device that has *seen your screen* can sync. The code expires after 3 minutes.
+- The first time on Windows, allow Raksha through the firewall on **Private networks**.
+
+![Sync flow](docs/raksha-sync-screens.png)
+
+For technical details and troubleshooting, see [docs/SYNC.md](docs/SYNC.md).
+
+## Windows laptop / desktop version (Raksha.exe)
+
+The `desktop/` folder contains the Windows version. It has the same features and uses the **same encrypted vault format** as the phone app.
+
+**Get the exe:** the same GitHub workflow also builds `Raksha.exe` on a Windows machine:
+
+- **Actions** → latest run → **Artifacts** → **Raksha-windows-exe**, or
+- push a `v*` tag and download `Raksha.exe` from **Releases**. The Release includes both the APK and the exe.
+
+**Install:** no installer is needed. Copy `Raksha.exe` anywhere (for example your Desktop) and double-click it.
+
+> Windows SmartScreen may say "Windows protected your PC", because the exe is not code-signed. Click **More info → Run anyway**. This only happens the first time.
+
+**Differences from the phone app:**
+
+- Each user's vault is stored in `%APPDATA%\Raksha\users\` as a separate encrypted file.
+- The app locks when you **minimise** it or after **5 minutes** without use, instead of every time you switch windows.
+- On Windows 10 (version 2004) and later, the window is hidden from screenshots, screen recording and screen sharing (Teams, Zoom, Meet).
+
+**Move your passwords between phone and laptop:** on one device, use **Settings → Export encrypted backup**. On the other, use **Settings → Restore from backup** and enter the master password the backup was made with. You can copy the file over Google Drive, USB or email; it is safe because it is fully encrypted.
+
+**Run from source (optional):**
+
+```bash
+cd desktop
+pip install -r requirements.txt
+python raksha_desktop.py          # run the app
+python test_vault.py              # run the encryption tests
+python test_sync.py               # run the sync tests (two vaults over a real network socket)
+```
+
 ## Build locally (optional)
 
 Open the folder in **Android Studio** (Ladybug or newer), wait for Gradle sync, and press ▶ Run. You can also run:
@@ -150,6 +216,7 @@ The logo is a gold shield (*rakshā*, protection) holding a lotus with a keyhole
 ## Project layout
 
 ```
+desktop/                     # Windows version (Python + Qt): raksha_desktop.py, raksha_vault.py
 app/src/main/java/com/securevault/app/
 ├── MainActivity.kt          # screenshot blocking, auto-lock on leave
 ├── VaultViewModel.kt        # app logic, lockout, clipboard auto-clear

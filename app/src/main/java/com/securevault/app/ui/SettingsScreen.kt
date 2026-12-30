@@ -4,6 +4,23 @@ import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.size
+import androidx.compose.material.icons.filled.QrCode2
+import androidx.compose.material.icons.filled.QrCodeScanner
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.text.style.TextAlign
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
+import com.securevault.app.sync.SyncProtocol
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -48,6 +65,7 @@ fun SettingsScreen(vm: VaultViewModel) {
     var confirm by remember { mutableStateOf("") }
     var showErrors by remember { mutableStateOf(false) }
     var pendingImport by remember { mutableStateOf<Uri?>(null) }
+    var confirmDeleteAccount by remember { mutableStateOf(false) }
 
     val exportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json")
@@ -60,6 +78,11 @@ fun SettingsScreen(vm: VaultViewModel) {
     ) { uri ->
         vm.externalActivityOpen = false
         if (uri != null) { vm.clearAuthError(); pendingImport = uri }
+    }
+
+    val scanLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
+        vm.externalActivityOpen = false
+        result.contents?.let { vm.syncWithScanned(it) }
     }
 
     val tooShort = newPw.length < MIN_MASTER_LENGTH
@@ -80,12 +103,55 @@ fun SettingsScreen(vm: VaultViewModel) {
     ) { padding ->
         Box(Modifier.padding(padding)) {
             CenteredForm {
+                Text(
+                    "Signed in as  ${vm.currentUser ?: ""}",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                SettingsCard("Sync devices") {
+                    BodyText(
+                        "Keep the same passwords on your phone, tablet and laptop. Sign in to the same user ID on both " +
+                            "devices and put them on the same Wi-Fi, " +
+                            "then show the QR code on one and scan it with the other. Data goes directly between your " +
+                            "devices, encrypted with a one-time key – never through the internet."
+                    )
+                    Button(
+                        onClick = {
+                            vm.externalActivityOpen = true
+                            scanLauncher.launch(
+                                ScanOptions()
+                                    .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                                    .setPrompt("Scan the QR code shown on your laptop or other device")
+                                    .setBeepEnabled(false)
+                                    .setOrientationLocked(false)
+                            )
+                        },
+                        enabled = !vm.syncing && !vm.busy,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(Icons.Filled.QrCodeScanner, contentDescription = null)
+                        Text("  Scan QR code")
+                    }
+                    OutlinedButton(
+                        onClick = vm::startHosting,
+                        enabled = !vm.syncing && !vm.busy,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(Icons.Filled.QrCode2, contentDescription = null)
+                        Text("  Show QR code (phone ↔ tablet)")
+                    }
+                    if (vm.syncing) {
+                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                        BodyText("Syncing…")
+                    }
+                }
+
                 SettingsCard("Change master password") {
                     PasswordField(
                         value = current, onValueChange = { current = it; vm.clearAuthError() },
                         label = "Current master password", imeAction = ImeAction.Next,
-                        isError = pendingImport == null && vm.authError != null,
-                        supportingText = if (pendingImport == null) vm.authError else null,
+                        isError = pendingImport == null && !confirmDeleteAccount && vm.authError != null,
+                        supportingText = if (pendingImport == null && !confirmDeleteAccount) vm.authError else null,
                     )
                     PasswordField(
                         value = newPw, onValueChange = { newPw = it },
@@ -151,11 +217,69 @@ fun SettingsScreen(vm: VaultViewModel) {
                             "• Shown passwords hide after 30 seconds; copied passwords are wiped from the clipboard after 30 seconds.\n" +
                             "• The app locks the moment you leave it, and blocks screenshots.\n" +
                             "• 5 wrong attempts trigger a timeout that grows each time.\n" +
-                            "• The app has no internet permission – nothing ever leaves your device."
+                            "• Each user's passwords are in a separate file, encrypted with their own master password.\n" +
+                            "• Network access is used only for Wi-Fi sync between your own devices, encrypted with a one-time key. Nothing is ever sent to the internet or any server."
                     )
+                }
+
+                SettingsCard("Delete my account") {
+                    BodyText(
+                        "Permanently deletes your account and all its passwords from this device. Other users are " +
+                            "not affected. Export a backup first if you might need them."
+                    )
+                    OutlinedButton(
+                        onClick = { vm.clearAuthError(); confirmDeleteAccount = true },
+                        enabled = !vm.busy,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Delete my account…", color = MaterialTheme.colorScheme.error) }
                 }
             }
         }
+    }
+
+    if (confirmDeleteAccount) {
+        MasterPasswordDialog(
+            title = "Delete account?",
+            message = "This permanently deletes the account \"${vm.currentUser}\" and ALL its saved passwords " +
+                "from this device. Other users are not affected. Enter your master password to confirm.",
+            busy = vm.busy,
+            error = vm.authError,
+            confirmLabel = "Delete forever",
+            onConfirm = { pw -> vm.deleteAccount(pw) { confirmDeleteAccount = false } },
+            onDismiss = { confirmDeleteAccount = false; vm.clearAuthError() },
+        )
+    }
+
+    vm.syncHost?.let { host ->
+        val qr = remember(host.uri) { SyncProtocol.qrBitmap(host.uri).asImageBitmap() }
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text("Scan to sync") },
+            text = {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text("On the other device open Raksha → Settings → Sync devices → Scan QR code.")
+                    Image(
+                        bitmap = qr,
+                        contentDescription = "Sync QR code",
+                        modifier = Modifier.size(260.dp).background(Color.White),
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Text("Waiting for a device…  (${host.address})", style = MaterialTheme.typography.bodySmall)
+                    }
+                    Text(
+                        "Works once and expires in 3 minutes.",
+                        style = MaterialTheme.typography.bodySmall,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+            },
+            confirmButton = {},
+            dismissButton = { TextButton(onClick = vm::cancelHosting) { Text("Cancel") } },
+        )
     }
 
     pendingImport?.let { uri ->

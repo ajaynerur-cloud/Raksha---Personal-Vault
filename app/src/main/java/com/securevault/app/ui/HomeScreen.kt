@@ -25,9 +25,11 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -104,18 +106,23 @@ fun HomeScreen(vm: VaultViewModel) {
                         Spacer(Modifier.width(10.dp))
                         Text("रक्षा")
                         Text(
-                            "  Raksha",
+                            "  ${vm.currentUser ?: ""}",
                             style = MaterialTheme.typography.titleSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 },
                 actions = {
                     IconButton(onClick = vm::openSettings) {
+                        Icon(Icons.Filled.Sync, contentDescription = "Sync devices")
+                    }
+                    IconButton(onClick = vm::openSettings) {
                         Icon(Icons.Filled.Settings, contentDescription = "Settings")
                     }
                     IconButton(onClick = vm::lock) {
-                        Icon(Icons.Filled.Lock, contentDescription = "Lock now")
+                        Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = "Sign out")
                     }
                 },
             )

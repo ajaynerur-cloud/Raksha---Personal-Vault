@@ -7,8 +7,8 @@ import com.securevault.app.VaultViewModel
 @Composable
 fun SecureVaultApp(vm: VaultViewModel) {
     when (val screen = vm.screen) {
-        Screen.Setup -> SetupScreen(vm)
-        Screen.Unlock -> UnlockScreen(vm)
+        Screen.CreateAccount -> CreateAccountScreen(vm)
+        Screen.SignIn -> SignInScreen(vm)
         Screen.Home -> HomeScreen(vm)
         is Screen.Edit -> EditScreen(vm, screen.entryId)
         Screen.Settings -> SettingsScreen(vm)
