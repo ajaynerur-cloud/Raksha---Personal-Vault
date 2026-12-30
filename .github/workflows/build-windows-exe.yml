@@ -1,0 +1,53 @@
+name: Build Windows EXE
+
+# Builds Raksha.exe (the Windows laptop/desktop app in desktop/) on a Windows machine.
+# Download it from: Actions -> latest run -> Artifacts -> Raksha-windows-exe
+# Push a tag like v1.0.0 to also attach Raksha.exe to a GitHub Release.
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:     # adds a "Run workflow" button on the Actions tab
+
+permissions:
+  contents: write        # needed to publish a GitHub Release when you push a v* tag
+
+jobs:
+  windows-exe:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt pyinstaller
+
+      - name: Test encryption, accounts, sync and sharing
+        run: |
+          python test_vault.py
+          python test_users.py
+          python test_sync.py
+          python test_share.py
+
+      - name: Build Raksha.exe
+        run: pyinstaller --noconfirm --onefile --windowed --name Raksha --icon raksha.ico raksha_desktop.py
+
+      - name: Upload EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: Raksha-windows-exe
+          path: desktop/dist/Raksha.exe
+
+      - name: Publish GitHub Release (on v* tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: desktop/dist/Raksha.exe
